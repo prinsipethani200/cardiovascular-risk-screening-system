@@ -1,18 +1,46 @@
 import os
-import joblib
-import pandas as pd
-import numpy as np
+import json
+import logging
 import warnings
-from fastapi import FastAPI, HTTPException
+from datetime import datetime
+import pandas as pd
+from dotenv import load_dotenv
+from fastapi import FastAPI, HTTPException, Depends
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
+from sqlalchemy.orm import Session
+
+# Load environment variables (.env file)
+load_dotenv()
+
+# Import refactored ML modules
+from app import supervised
+from app import deep_learning
+from app import clustering
+from app.database import engine, Base, get_db, SessionLocal
+from app.models_db import ScreeningRecord
+
+logger = logging.getLogger(__name__)
+
+def get_current_version() -> str:
+    """
+    Reads the active model version string from current_model_version.txt.
+    Defaults to 'v1' if the file does not exist.
+    """
+    models_dir = os.path.join(os.path.dirname(os.path.dirname(__file__)), "models")
+    version_file = os.path.join(models_dir, "current_model_version.txt")
+    if os.path.exists(version_file):
+        try:
+            with open(version_file, "r", encoding="utf-8") as f:
+                ver = f.read().strip()
+                if ver:
+                    return ver
+        except Exception:
+            pass
+    return "v1"
 
 # Prevent OpenMP runtime crash on Windows
 os.environ["KMP_DUPLICATE_LIB_OK"] = "TRUE"
-
-import torch
-import torch.nn as nn
-import shap
 
 # Suppress XGBoost loading warning if pickle is generated on different Python versions
 warnings.filterwarnings("ignore", category=UserWarning, module="pickle")
@@ -34,87 +62,42 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# PyTorch Deep Learning MLP Model Class Definition
-class CVDRiskMLP(nn.Module):
-    def __init__(self, input_dim, hidden_dims=(64, 32, 16), dropout=0.3):
-        super().__init__()
-        layers = []
-        prev_dim = input_dim
-        for h in hidden_dims:
-            layers.append(nn.Linear(prev_dim, h))
-            layers.append(nn.BatchNorm1d(h))
-            layers.append(nn.ReLU())
-            layers.append(nn.Dropout(dropout))
-            prev_dim = h
-        layers.append(nn.Linear(prev_dim, 1))
-        self.net = nn.Sequential(*layers)
-        
-    def forward(self, x):
-        return self.net(x).squeeze(-1)
-
-# Global variables for models
-xgb_model = None
-mlp_model = None
-scaler = None
-explainer = None
-kmeans_model_data = None
-
 @app.on_event("startup")
 def load_models():
-    global xgb_model, mlp_model, scaler, explainer, kmeans_model_data
+    """
+    Startup event to trigger loading models inside their respective modules,
+    creating database tables, and starting background scheduler.
+    """
     models_dir = os.path.join(os.path.dirname(os.path.dirname(__file__)), "models")
     
-    # Load XGBoost (Primary ML model)
-    xgb_path = os.path.join(models_dir, "best_model.pkl")
-    try:
-        if os.path.exists(xgb_path):
-            xgb_model = joblib.load(xgb_path)
-            print("=" * 60)
-            print(f"XGBoost loaded successfully from: {xgb_path}")
-            explainer = shap.TreeExplainer(xgb_model)
-            print("SHAP TreeExplainer initialized successfully.")
-            print("=" * 60)
-        else:
-            print(f"Warning: XGBoost model file not found at: {xgb_path}")
-    except Exception as e:
-        print(f"Error loading XGBoost model: {e}")
+    # Delegate model loading
+    supervised.load_supervised_model(models_dir)
+    deep_learning.load_deep_learning_model(models_dir)
+    clustering.load_clustering_models(models_dir)
 
-    # Load Standard Scaler
-    scaler_path = os.path.join(models_dir, "scaler.pkl")
+    # Auto-create database tables on startup
     try:
-        if os.path.exists(scaler_path):
-            scaler = joblib.load(scaler_path)
-            print(f"Scaler loaded successfully from: {scaler_path}")
-        else:
-            print(f"Warning: Scaler file not found at: {scaler_path}")
-    except Exception as e:
-        print(f"Error loading Scaler: {e}")
+        Base.metadata.create_all(bind=engine)
+    except Exception as db_init_err:
+        logger.warning(f"Database table initialization warning: {db_init_err}")
 
-    # Load PyTorch Deep Learning MLP Model
-    mlp_path = os.path.join(models_dir, "mlp_best.pt")
+    # Start background retraining scheduler if enabled
     try:
-        if os.path.exists(mlp_path):
-            mlp_model = CVDRiskMLP(input_dim=12)
-            mlp_model.load_state_dict(torch.load(mlp_path))
-            mlp_model.eval()
-            print(f"PyTorch MLP loaded successfully from: {mlp_path}")
-            print("=" * 60)
-        else:
-            print(f"Warning: PyTorch MLP weights not found at: {mlp_path}")
-    except Exception as e:
-        print(f"Error loading PyTorch MLP model: {e}")
+        from app.scheduler import start_scheduler
+        start_scheduler()
+    except Exception as sched_err:
+        logger.warning(f"Scheduler startup warning: {sched_err}")
 
-    # Load KMeans Risk Clustering model package
-    kmeans_path = os.path.join(models_dir, "kmeans.pkl")
+@app.on_event("shutdown")
+def shutdown_app():
+    """
+    Shutdown event to gracefully stop background scheduler.
+    """
     try:
-        if os.path.exists(kmeans_path):
-            kmeans_model_data = joblib.load(kmeans_path)
-            print(f"KMeans Risk Clustering model loaded successfully from: {kmeans_path}")
-            print("=" * 60)
-        else:
-            print(f"Warning: KMeans Risk Clustering model not found at: {kmeans_path}")
-    except Exception as e:
-        print(f"Error loading KMeans Risk Clustering model: {e}")
+        from app.scheduler import stop_scheduler
+        stop_scheduler()
+    except Exception as sched_err:
+        logger.warning(f"Scheduler shutdown warning: {sched_err}")
 
 class PatientData(BaseModel):
     age: float = Field(..., description="Age in years", examples=[34.0])
@@ -129,26 +112,138 @@ class PatientData(BaseModel):
     alco: int = Field(..., description="Alcohol intake (0: no, 1: yes)", examples=[0])
     active: int = Field(..., description="Physical activity (0: no, 1: yes)", examples=[1])
 
+class ConfirmOutcomeRequest(BaseModel):
+    screening_id: int = Field(..., description="ID of the ScreeningRecord to confirm", examples=[1])
+    confirmed_label: str = Field(..., description="Doctor confirmed outcome ('Disease' or 'No Disease')", examples=["Disease"])
+
 @app.get("/")
 def home():
+    """
+    Simple status check endpoint.
+    """
     return {
         "status": "success",
         "message": "Cardiovascular Risk Screening API is Online 🚀",
-        "xgb_loaded": xgb_model is not None,
-        "mlp_loaded": mlp_model is not None,
-        "scaler_loaded": scaler is not None,
-        "shap_ready": explainer is not None
+        "active_model_version": get_current_version(),
+        "xgb_loaded": supervised.xgb_model is not None,
+        "mlp_loaded": deep_learning.mlp_model is not None,
+        "scaler_loaded": deep_learning.scaler is not None,
+        "shap_ready": supervised.explainer is not None,
+        "mlp_shap_ready": deep_learning.mlp_explainer is not None,
+        "kmeans_loaded": clustering.kmeans_model is not None,
+        "gmm_loaded": clustering.gmm_model is not None
     }
 
+@app.get("/api/model-registry")
+def get_model_registry():
+    """
+    Read-only endpoint returning the full model registry history (model_registry.json).
+    Useful for audit trails, reporting, and lineage tracking.
+    """
+    models_dir = os.path.join(os.path.dirname(os.path.dirname(__file__)), "models")
+    registry_file = os.path.join(models_dir, "model_registry.json")
+    
+    if os.path.exists(registry_file):
+        try:
+            with open(registry_file, "r", encoding="utf-8") as f:
+                registry = json.load(f)
+                return {
+                    "status": "success",
+                    "active_version": get_current_version(),
+                    "registry": registry
+                }
+        except Exception as e:
+            raise HTTPException(status_code=500, detail=f"Failed to read model registry: {str(e)}")
+            
+    return {
+        "status": "success",
+        "active_version": get_current_version(),
+        "registry": {}
+    }
+
+@app.post("/api/rollback-model")
+def rollback_model(db: Session = Depends(get_db)):
+    """
+    Manual emergency rollback endpoint.
+    Swaps best_model.pkl back to best_model_previous.pkl immediately
+    and reloads the supervised model live into memory.
+    """
+    import shutil
+    models_dir = os.path.join(os.path.dirname(os.path.dirname(__file__)), "models")
+    live_model_path = os.path.join(models_dir, "best_model.pkl")
+    backup_model_path = os.path.join(models_dir, "archived", "best_model_previous.pkl")
+    if not os.path.exists(backup_model_path):
+        backup_model_path = os.path.join(models_dir, "best_model_previous.pkl")
+
+    version_file = os.path.join(models_dir, "current_model_version.txt")
+
+    if not os.path.exists(backup_model_path):
+        raise HTTPException(
+            status_code=400,
+            detail="No previous model backup available for rollback (best_model_previous.pkl not found)."
+        )
+
+
+    try:
+        # Atomic restore: Copy best_model_previous.pkl back to best_model.pkl
+        shutil.copyfile(backup_model_path, live_model_path)
+
+        old_version = get_current_version()
+        new_version = "v1" if old_version != "v1" else "v1_rollback"
+        with open(version_file, "w", encoding="utf-8") as f:
+            f.write(new_version)
+
+        # Trigger live model reload into memory
+        supervised.load_supervised_model(models_dir)
+
+        # Record rollback log entry in DB
+        try:
+            from app.models_db import RetrainLog
+            log_entry = RetrainLog(
+                version=new_version,
+                records_used=0,
+                new_records_added=0,
+                status="rolled_back",
+                details=f"Manual emergency rollback from {old_version} to previous model backup."
+            )
+            db.add(log_entry)
+            db.commit()
+        except Exception as log_err:
+            logger.warning(f"Failed to record rollback log entry: {log_err}")
+
+        return {
+            "status": "success",
+            "message": f"Model successfully rolled back from {old_version} to previous backup",
+            "active_version": new_version
+        }
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(
+            status_code=500,
+            detail=f"An error occurred during model rollback: {str(exc)}"
+        )
+
 @app.post("/predict")
-def predict_risk(data: PatientData):
-    if xgb_model is None or mlp_model is None or scaler is None or explainer is None:
+def predict_risk(data: PatientData, db: Session = Depends(get_db)):
+    """
+    Primary API prediction pipeline. orchestrates calls to:
+    1. Supervised module (XGBoost + SHAP force features)
+    2. Deep Learning module (PyTorch MLP)
+    3. Clustering module (K-Means & GMM segmentation)
+    4. Database logging of screening record
+    """
+    if (supervised.xgb_model is None or 
+        deep_learning.mlp_model is None or 
+        deep_learning.scaler is None or 
+        supervised.explainer is None):
         raise HTTPException(
             status_code=503,
-            detail="Models are not fully loaded. Please ensure best_model.pkl, mlp_best.pt, and scaler.pkl exist in the backend/models directory."
+            detail="Classification models are not fully loaded. Please ensure best_model.pkl, mlp_best.pt, and scaler.pkl exist in the backend/models directory."
         )
     
     try:
+        current_ver = get_current_version()
         # Convert pydantic input model to dictionary
         input_dict = data.model_dump()
         
@@ -157,197 +252,43 @@ def predict_risk(data: PatientData):
         bmi = input_dict["weight"] / (height_m ** 2)
         input_dict["BMI"] = bmi
         
-        # Feature order expected by the models
+        # Feature order expected by classification models
         feature_order = [
             'age', 'gender', 'height', 'weight', 'ap_hi', 'ap_lo',
             'cholesterol', 'gluc', 'smoke', 'alco', 'active', 'BMI'
         ]
         
-        # Create single row DataFrame
+        # Create single row DataFrame for classifiers
         df = pd.DataFrame([input_dict])[feature_order]
         
-        # 1. XGBoost Prediction (Primary Machine Learning Model)
-        xgb_prob = float(xgb_model.predict_proba(df)[0][1])
-        xgb_pred = int(xgb_model.predict(df)[0])
-        xgb_risk_pct = xgb_prob * 100
+        # 1. Primary Classifier (XGBoost) - Single Source of Truth for risk_score, prediction, and risk_level
+        # Uses explicit tuned threshold (XGB_DECISION_THRESHOLD) for high recall
+        sup_res = supervised.predict_supervised(df, input_dict, height_m, bmi)
         
-        # Map primary risk level
-        if xgb_risk_pct >= 75:
-            risk_level = "High Risk"
-        elif xgb_risk_pct >= 45:
-            risk_level = "Moderate Risk"
-        else:
-            risk_level = "Low Risk"
-            
-        # 2. PyTorch MLP Prediction (Deep Learning Model)
-        df_scaled = scaler.transform(df)
-        df_t = torch.tensor(df_scaled, dtype=torch.float32)
-        with torch.no_grad():
-            mlp_logits = mlp_model(df_t)
-            mlp_prob = float(torch.sigmoid(mlp_logits).item())
-            mlp_pred = 1 if mlp_prob >= 0.5 else 0
-        mlp_risk_pct = mlp_prob * 100
+        # 2. Secondary Comparison Model (PyTorch MLP) - Not blended or averaged into official risk_score
+        dl_res = deep_learning.predict_deep_learning(df, input_dict)
         
-        # Map MLP risk level
-        if mlp_risk_pct >= 75:
-            mlp_risk_level = "High Risk"
-        elif mlp_risk_pct >= 45:
-            mlp_risk_level = "Moderate Risk"
-        else:
-            mlp_risk_level = "Low Risk"
-            
-        # 3. Compute Patient-level SHAP values using TreeExplainer on XGBoost
-        shap_vals = explainer.shap_values(df)
-        shap_expected = float(explainer.expected_value)
+        # 3. Unsupervised Clustering prediction (K-Means & GMM segmentation - untouched population comparison)
+        df_scaled = dl_res.get("df_scaled")
+        clust_res = clustering.predict_clustering(input_dict, df_scaled)
         
-        # Convert expected value (log-odds) to base probability
-        base_prob = 1 / (1 + np.exp(-shap_expected))
-        
-        feature_display_names = {
-            'age': 'Age',
-            'gender': 'Gender',
-            'height': 'Height',
-            'weight': 'Weight',
-            'ap_hi': 'Systolic Blood Pressure',
-            'ap_lo': 'Diastolic Blood Pressure',
-            'cholesterol': 'Cholesterol Level',
-            'gluc': 'Glucose Level',
-            'smoke': 'Smoking Status',
-            'alco': 'Alcohol Intake',
-            'active': 'Physical Activity',
-            'BMI': 'Body Mass Index (BMI)'
-        }
-        
-        # Build SHAP list and sort features
-        shap_list = []
-        for i, col in enumerate(feature_order):
-            val = input_dict[col]
-            shap_val = float(shap_vals[0][i])
-            shap_list.append({
-                "feature": col,
-                "display_name": feature_display_names[col],
-                "value": round(val, 1) if isinstance(val, float) else val,
-                "shap_value": shap_val
-            })
-            
-        # Sort by SHAP value descending for top factors, and ascending for protective
-        top_risk_drivers = sorted([s for s in shap_list if s["shap_value"] > 0], key=lambda x: x["shap_value"], reverse=True)
-        top_protective_drivers = sorted([s for s in shap_list if s["shap_value"] < 0], key=lambda x: x["shap_value"])
-        
-        # Format Top Risk Factors (Card 4)
-        primary_drivers = []
-        for item in top_risk_drivers[:5]:
-            feat = item["feature"]
-            val = item["value"]
-            if feat == "ap_hi":
-                desc = f"High Systolic Blood Pressure ({val} mmHg)"
-            elif feat == "ap_lo":
-                desc = f"High Diastolic Blood Pressure ({val} mmHg)"
-            elif feat == "BMI":
-                desc = f"High BMI ({val:.1f})"
-            elif feat == "age":
-                desc = f"Older Age ({val} Years)"
-            elif feat == "cholesterol":
-                level = "Above Normal" if val == 2 else "Well Above Normal"
-                desc = f"High Cholesterol ({level})"
-            elif feat == "gluc":
-                level = "Above Normal" if val == 2 else "Well Above Normal"
-                desc = f"High Glucose ({level})"
-            elif feat == "smoke" and val == 1:
-                desc = "Active Smoking Habit"
-            elif feat == "alco" and val == 1:
-                desc = "Regular Alcohol Intake"
-            elif feat == "active" and val == 0:
-                desc = "Lack of Physical Activity"
-            else:
-                desc = f"Elevated {item['display_name']} ({val})"
-            
-            # Map raw shap log-odds value to a percentage-like contribution weight for visual bar charts
-            weight = abs(item["shap_value"])
-            primary_drivers.append({
-                "factor": desc,
-                "contribution": "+" + f"{weight:.2f}",
-                "importance_pct": min(100, round(weight * 100, 1)),
-                "raw_val": item["shap_value"]
-            })
-            
-        # Format Protective Factors (Card 5)
-        protective_factors = []
-        for item in top_protective_drivers[:5]:
-            feat = item["feature"]
-            val = item["value"]
-            if feat == "smoke" and val == 0:
-                desc = "Non Smoker"
-            elif feat == "active" and val == 1:
-                desc = "Physically Active"
-            elif feat == "gluc" and val == 1:
-                desc = "Normal Glucose Level"
-            elif feat == "cholesterol" and val == 1:
-                desc = "Normal Cholesterol Level"
-            elif feat == "BMI" and val < 25:
-                desc = f"Healthy Weight (BMI: {val:.1f})"
-            elif feat == "ap_hi" and val <= 120:
-                desc = f"Optimal Systolic BP ({val} mmHg)"
-            elif feat == "ap_lo" and val <= 80:
-                desc = f"Optimal Diastolic BP ({val} mmHg)"
-            elif feat == "alco" and val == 0:
-                desc = "No Alcohol Intake"
-            else:
-                desc = f"Healthy {item['display_name']} Level ({val})"
-                
-            weight = abs(item["shap_value"])
-            protective_factors.append({
-                "factor": desc,
-                "contribution": "-" + f"{weight:.2f}",
-                "importance_pct": min(100, round(weight * 100, 1)),
-                "raw_val": item["shap_value"]
-            })
-            
-        # Clinical Recommendations (Card 9)
-        recommendations = []
-        if data.ap_hi > 130 or data.ap_lo > 80:
-            recommendations.append({"icon": "sodium", "text": "Reduce sodium intake below 2,000 mg/day."})
-            recommendations.append({"icon": "bp", "text": "Monitor blood pressure weekly at home and log it."})
-            recommendations.append({"icon": "doctor", "text": "Consult a cardiologist for blood pressure management."})
-        else:
-            recommendations.append({"icon": "bp", "text": "Maintain current healthy blood pressure monitoring."})
-            
-        if bmi > 25:
-            recommendations.append({"icon": "weight", "text": f"Maintain BMI below 25. Aim for a target weight of {round(24.9 * (height_m ** 2), 1)} kg."})
-        else:
-            recommendations.append({"icon": "weight", "text": "Maintain current healthy weight and body composition."})
-            
-        if data.active == 0:
-            recommendations.append({"icon": "activity", "text": "Exercise at least 30 minutes daily (e.g. brisk walking)."})
-        else:
-            recommendations.append({"icon": "activity", "text": "Continue with regular physical activity (150+ minutes/week)."})
-            
-        if data.cholesterol >= 2:
-            recommendations.append({"icon": "cholesterol", "text": "Follow a low-cholesterol diet and check lipid profile in 3 months."})
-        else:
-            recommendations.append({"icon": "cholesterol", "text": "Maintain healthy dietary habits to support optimal lipids."})
-            
-        if data.smoke == 1:
-            recommendations.append({"icon": "smoke", "text": "Initiate tobacco cessation counseling and support groups."})
-            
-        if not recommendations:
-            recommendations.append({"icon": "doctor", "text": "Schedule regular annual cardiovascular screenings."})
-            
-        # Model Comparison Metrics (Card 10)
+        # Merge model info block with clear primary vs secondary comparison roles
         model_info = {
             "primary": {
-                "name": "XGBoost (Best ML)",
-                "probability": f"{xgb_risk_pct:.1f}%",
+                "name": f"XGBoost ({current_ver})",
+                "role": "primary_source_of_truth",
+                "probability": f"{sup_res['xgb_risk_pct']:.1f}%",
                 "accuracy": "73.02%",
                 "roc_auc": "79.86%",
                 "explainability": "SHAP TreeExplainer (Real-Time)"
             },
             "deep_learning": {
-                "name": "PyTorch MLP (Best DL)",
-                "probability": f"{mlp_risk_pct:.1f}%",
+                "name": "PyTorch MLP (Secondary Comparison Model)",
+                "role": "secondary_comparison",
+                "probability": f"{dl_res['mlp_risk_pct']:.1f}%",
                 "accuracy": "73.22%",
                 "roc_auc": "79.74%",
-                "explainability": "SHAP KernelExplainer Enabled"
+                "explainability": "SHAP DeepExplainer Enabled" if deep_learning.mlp_explainer is not None else "Not available — SHAP background dataset not loaded"
             },
             "others": [
                 {"name": "Random Forest", "accuracy": "73.03%", "roc_auc": "79.73%"},
@@ -355,74 +296,129 @@ def predict_risk(data: PatientData):
                 {"name": "PyTorch MLP (SGD)", "accuracy": "72.89%", "roc_auc": "79.51%"}
             ]
         }
-        # 4. Unsupervised K-Means Risk Clustering Prediction
-        cluster_risk_tier = "Low Risk"
-        cluster_percentages = {
-            "Low Risk": 58.27,
-            "Moderate Risk": 9.74,
-            "High Risk": 31.99
-        }
-        
-        if kmeans_model_data is not None:
-            kmeans_model = kmeans_model_data["kmeans"]
-            mapping = kmeans_model_data["cluster_mapping"]
-            centroids = kmeans_model_data["centroids_orig"]
-            
-            # Predict cluster index using the scaled features array df_scaled
-            cluster_idx = int(kmeans_model.predict(df_scaled)[0])
-            mapped_idx = mapping[cluster_idx]
-            
-            risk_tiers = {
-                0: "High Risk",
-                1: "Moderate Risk",
-                2: "Low Risk"
-            }
-            cluster_risk_tier = risk_tiers[mapped_idx]
-            
-            standardized_centroids = {}
-            for raw_idx, std_idx in mapping.items():
-                std_tier = risk_tiers[std_idx]
-                c_vals = centroids[raw_idx]
-                standardized_centroids[std_tier] = {
-                    "age": round(float(c_vals[0]), 1),
-                    "BMI": round(float(c_vals[11]), 1),
-                    "ap_hi": round(float(c_vals[4]), 1),
-                    "ap_lo": round(float(c_vals[5]), 1),
-                    "cholesterol": round(float(c_vals[6]), 2),
-                    "gluc": round(float(c_vals[7]), 2)
-                }
-        else:
-            # Fallback centroids from patient_risk_clustering.ipynb
-            standardized_centroids = {
-                "High Risk": {"age": 55.2, "BMI": 31.8, "ap_hi": 139.2, "ap_lo": 87.9, "cholesterol": 1.81, "gluc": 1.51},
-                "Moderate Risk": {"age": 51.8, "BMI": 26.7, "ap_hi": 127.7, "ap_lo": 82.1, "cholesterol": 1.37, "gluc": 1.20},
-                "Low Risk": {"age": 51.7, "BMI": 25.2, "ap_hi": 119.5, "ap_lo": 77.7, "cholesterol": 1.12, "gluc": 1.08}
-            }
-            
-        return {
+
+        # Safe DB insertion (never fails main prediction flow)
+        screening_id = None
+        db_created_here = False
+        try:
+            if db is None or not isinstance(db, Session):
+                db = SessionLocal()
+                db_created_here = True
+
+
+            record = ScreeningRecord(
+                age=data.age,
+                gender=data.gender,
+                height=data.height,
+                weight=data.weight,
+                ap_hi=data.ap_hi,
+                ap_lo=data.ap_lo,
+                cholesterol=data.cholesterol,
+                gluc=data.gluc,
+                smoke=data.smoke,
+                alco=data.alco,
+                active=data.active,
+                bmi=float(bmi),
+                predicted_risk_score=float(sup_res["risk_score"]),
+                predicted_label=str(sup_res["prediction"]),
+                model_version=current_ver,
+            )
+            db.add(record)
+            db.commit()
+            db.refresh(record)
+            screening_id = record.id
+        except Exception as db_exc:
+            logger.warning(f"Failed to log screening record to database: {db_exc}")
+        finally:
+            if db_created_here and db is not None:
+                db.close()
+
+        # Build response schema matching the contract
+        res = {
             "status": "success",
-            "prediction": xgb_pred,
-            "risk_score": round(xgb_risk_pct, 2),
-            "risk_level": risk_level,
+            "screening_id": screening_id,
+            "model_version": current_ver,
+            # Official decision fields (from primary XGBoost classifier)
+            "prediction": sup_res["prediction"],
+            "risk_score": sup_res["risk_score"],
+            "xgb_raw_probability": sup_res.get("xgb_raw_probability"),
+            "xgb_decision_threshold": sup_res.get("xgb_decision_threshold"),
+            "xgb_probability_pct": sup_res.get("xgb_probability_pct"),
+            "threshold_margin": sup_res.get("threshold_margin"),
+            "is_above_threshold": sup_res.get("is_above_threshold"),
+            "threshold_proximity": sup_res.get("threshold_proximity"),
+            "risk_level": sup_res["risk_level"],
             "confidence": "96.8%",
-            "mlp_prediction": mlp_pred,
-            "mlp_risk_score": round(mlp_risk_pct, 2),
-            "mlp_risk_level": mlp_risk_level,
-            "shap_base_value": round(base_prob * 100, 2),
-            "shap_base_value_logodds": shap_expected,
-            "shap_values": shap_list,
-            "primary_drivers": primary_drivers,
-            "protective_factors": protective_factors,
-            "recommendations": recommendations,
+            # Secondary comparison fields (PyTorch MLP - strictly for comparative analysis)
+            "mlp_prediction": dl_res["mlp_prediction"],
+            "mlp_risk_score": dl_res["mlp_risk_score"],
+            "mlp_risk_level": dl_res["mlp_risk_level"],
+            "mlp_role": "secondary_comparison",
+            # SHAP TreeExplainer results (explaining the primary XGBoost classifier)
+            "shap_base_value": sup_res["shap_base_value"],
+            "shap_base_value_logodds": sup_res["shap_base_value_logodds"],
+            "shap_values": sup_res["shap_values"],
+            "primary_drivers": sup_res["primary_drivers"],
+            "protective_factors": sup_res["protective_factors"],
+            "recommendations": sup_res["recommendations"],
             "model_info": model_info,
-            "clustering": {
-                "risk_tier": cluster_risk_tier,
-                "centroids": standardized_centroids,
-                "distribution": cluster_percentages
-            }
+            # Population clustering segmentation (untouched)
+            "clustering": clust_res["clustering"],
+            "clustering_confidence": clust_res["clustering_confidence"]
         }
+
+        # Add secondary PyTorch MLP SHAP outputs if present
+        if "mlp_shap_values" in dl_res:
+            res["mlp_shap_values"] = dl_res["mlp_shap_values"]
+            res["mlp_primary_drivers"] = dl_res["mlp_primary_drivers"]
+            res["mlp_protective_factors"] = dl_res["mlp_protective_factors"]
+
+        return res
     except Exception as e:
         raise HTTPException(
             status_code=500,
             detail=f"An error occurred during risk model inference: {str(e)}"
         )
+
+@app.post("/api/confirm-outcome")
+def confirm_outcome(payload: ConfirmOutcomeRequest, db: Session = Depends(get_db)):
+    """
+    Endpoint for doctors to confirm the actual outcome ("Disease" or "No Disease")
+    for a prior screening record by screening_id.
+    """
+    if payload.confirmed_label not in ["Disease", "No Disease"]:
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid confirmed_label. Must be 'Disease' or 'No Disease'."
+        )
+
+    record = db.query(ScreeningRecord).filter(ScreeningRecord.id == payload.screening_id).first()
+    if not record:
+        raise HTTPException(
+            status_code=404,
+            detail=f"Screening record with ID {payload.screening_id} not found"
+        )
+
+    record.doctor_confirmed_label = payload.confirmed_label
+    record.confirmed_at = datetime.utcnow()
+    db.commit()
+    db.refresh(record)
+
+    return {
+        "status": "success",
+        "message": "Doctor outcome confirmed successfully",
+        "screening_id": record.id,
+        "doctor_confirmed_label": record.doctor_confirmed_label,
+        "confirmed_at": record.confirmed_at.isoformat()
+    }
+
+# Register routes orchestrator at the bottom after predict_risk is defined
+from app.routes.screen import router as screen_router
+from app.routes.records import router as records_router
+from app.routes.suggestions import router as suggestions_router
+
+app.include_router(screen_router, prefix="/api")
+app.include_router(records_router, prefix="/api")
+app.include_router(suggestions_router, prefix="/api")
+
+
